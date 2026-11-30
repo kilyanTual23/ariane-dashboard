@@ -21,7 +21,6 @@ import {
   IconRows,
   IconSearch,
   IconSquareCheck,
-  IconStar,
   IconTrash,
   IconUsers,
   IconX,
@@ -31,18 +30,21 @@ import { Menu, MenuItem, MenuLabel, MenuSeparator, Popover } from "@/components/
 import { MobileFab } from "@/components/MobileChrome";
 import { PersonBoard } from "@/components/PersonBoard";
 import { PersonCard, SlotStrip, type CardPerson } from "@/components/PersonCard";
+import { PersonFilterPanel } from "@/components/PersonFilterPanel";
 import { errorMessage, useToast } from "@/components/Toast";
-import { Toggle } from "@/components/Toggle";
 import { Avatar, buttonClass, EmptyState, Kbd, StatusDot } from "@/components/ui";
 import { missingHint, shortPlace } from "@/lib/names";
+import { activeFields, hasFieldState } from "@/lib/person-fields";
 import {
   BRANCHES,
   CENTURIES,
+  COMPLETIONS,
   countActiveFilters,
   DEFAULT_FILTERS,
   filtersCookie,
   filtersToParams,
-  MISSING_FILTERS,
+  sanitize,
+  SEXES,
   SORTS,
   type FilterState,
   type SortKey,
@@ -50,7 +52,7 @@ import {
 } from "@/lib/person-filters";
 import { matches } from "@/lib/search";
 import { useIsPhone } from "@/lib/use-media";
-import { KINSHIPS, STATUSES, type Status } from "@/lib/types";
+import { STATUSES, type Status } from "@/lib/types";
 
 export type GridPerson = CardPerson & {
   spouse: string | null;
@@ -60,6 +62,9 @@ export type GridPerson = CardPerson & {
   communes: string[];
   generation: number | null;
   branch: "paternelle" | "maternelle" | null;
+  sex: "M" | "F" | null;
+  /** État de chaque case, encodé par `encodeFieldStates`. */
+  states: string;
 };
 
 /** Nom de famille pour le tri : sans ponctuation de tête, « (LE) BARON » se range à L. */
@@ -100,12 +105,22 @@ const PRESETS: SavedView[] = [
   {
     id: "sans-naissance",
     name: "Sans acte de naissance",
-    filters: { ...DEFAULT_FILTERS, missing: "Acte de naissance" },
+    filters: { ...DEFAULT_FILTERS, fields: { "naissance-acte": "vide" } },
   },
   {
     id: "sans-mariage",
     name: "Sans acte de mariage",
-    filters: { ...DEFAULT_FILTERS, missing: "Acte de mariage" },
+    filters: { ...DEFAULT_FILTERS, fields: { "mariage-acte": "vide" } },
+  },
+  {
+    id: "sosa-sans-pere",
+    name: "Ancêtres directs sans père",
+    filters: { ...DEFAULT_FILTERS, sosaOnly: true, sort: "sosa", fields: { pere: "vide" } },
+  },
+  {
+    id: "sosa-sans-mere",
+    name: "Ancêtres directs sans mère",
+    filters: { ...DEFAULT_FILTERS, sosaOnly: true, sort: "sosa", fields: { mere: "vide" } },
   },
 ];
 
@@ -118,18 +133,26 @@ function statusMatches(filter: string, status: Status) {
   return status === filter;
 }
 
+/** « 1600 » couvre le XVIIe siècle et tout ce qui précède. */
+function inCentury(year: number | null, century: string) {
+  if (!year) return false;
+  const c = Number(century);
+  const start = Math.floor(year / 100) * 100;
+  return c === 1600 ? start <= 1600 : start === c;
+}
+
 function passes(p: GridPerson, f: FilterState, ignoreStatus = false) {
   if (f.sosaOnly && !p.sosa) return false;
   if (!ignoreStatus && !statusMatches(f.status, p.status)) return false;
   if (f.kinship && (p.kinship ?? "") !== f.kinship) return false;
-  if (f.missing && !p.missing.includes(f.missing)) return false;
+  for (const key in f.fields) if (!hasFieldState(p.states, key, f.fields[key])) return false;
+  if (f.surname && p.surname.trim() !== f.surname) return false;
+  if (f.sex && (p.sex ?? "?") !== f.sex) return false;
   if (f.commune && !p.communes.includes(f.commune)) return false;
-  if (f.century) {
-    const c = Number(f.century);
-    if (!p.birthYear) return false;
-    const born = Math.floor(p.birthYear / 100) * 100;
-    if (c === 1600 ? born > 1600 : born !== c) return false;
-  }
+  if (f.century && !inCentury(p.birthYear, f.century)) return false;
+  if (f.deathCentury && !inCentury(p.deathYear, f.deathCentury)) return false;
+  // Tranches de 25 % ; 100 % forme la sienne.
+  if (f.completion && String(Math.floor(p.percent / 25) * 25) !== f.completion) return false;
   if (f.generation && String(p.generation ?? "") !== f.generation) return false;
   if (f.branch && p.branch !== f.branch) return false;
   return matches(
@@ -256,14 +279,6 @@ export function PersonExplorer({
     [people, filters, shownView],
   );
 
-  // Valeurs proposées dans les filtres, tirées des fiches elles-mêmes.
-  const communeOptions = useMemo(() => {
-    const count = new Map<string, number>();
-    for (const p of people) for (const c of p.communes) count.set(c, (count.get(c) ?? 0) + 1);
-    return [...count.entries()].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
-  }, [people]);
-  const maxGeneration = useMemo(() => Math.max(0, ...people.map((p) => p.generation ?? 0)), [people]);
-
   // Trié par nom : regroupement par initiale, avec un index pour sauter d'une lettre à l'autre.
   const groups = useMemo(() => {
     if (filters.sort !== "name") return [{ letter: null as string | null, people: filtered }];
@@ -286,7 +301,7 @@ export function PersonExplorer({
   };
 
   const applyView = (v: SavedView) => {
-    setFilters({ ...DEFAULT_FILTERS, ...v.filters });
+    setFilters(sanitize(v.filters));
     setActiveViewId(v.id);
   };
 
@@ -358,104 +373,13 @@ export function PersonExplorer({
 
   // Le panneau de filtres : menu déroulant sur ordinateur, tiroir sur téléphone.
   const filterPanel = (
-    <div className="flex flex-col gap-3">
-      <label className="flex items-center justify-between gap-3 text-ui">
-        <span className="flex items-center gap-2">
-          <IconStar size={14} className="text-fg-subtle" />
-          Ancêtres directs (Sosa) uniquement
-        </span>
-        <Toggle checked={filters.sosaOnly} onChange={(v) => update({ sosaOnly: v })} />
-      </label>
-      <label className="block">
-        <span className="label">Il manque</span>
-        <select className="field" value={filters.missing} onChange={(e) => update({ missing: e.target.value })}>
-          <option value="">Peu importe</option>
-          {MISSING_FILTERS.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="block">
-        <span className="label">Commune</span>
-        <select className="field" value={filters.commune} onChange={(e) => update({ commune: e.target.value })}>
-          <option value="">Toutes</option>
-          {communeOptions.map(([c, n]) => (
-            <option key={c} value={c}>
-              {c} ({n})
-            </option>
-          ))}
-        </select>
-      </label>
-      <div className="grid grid-cols-2 gap-2">
-        <label className="block">
-          <span className="label">Naissance</span>
-          <select className="field" value={filters.century} onChange={(e) => update({ century: e.target.value })}>
-            <option value="">Toute époque</option>
-            {CENTURIES.map((c) => (
-              <option key={c.value} value={c.value}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="block">
-          <span className="label">Génération</span>
-          <select
-            className="field"
-            value={filters.generation}
-            onChange={(e) => update({ generation: e.target.value })}
-            disabled={!maxGeneration}
-          >
-            <option value="">Toutes</option>
-            {Array.from({ length: maxGeneration }, (_, i) => i + 1).map((g) => (
-              <option key={g} value={String(g)}>
-                G{g}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <label className="block">
-        <span className="label">Branche</span>
-        <select
-          className="field"
-          value={filters.branch}
-          onChange={(e) => update({ branch: e.target.value })}
-          disabled={!maxGeneration}
-        >
-          <option value="">Les deux</option>
-          {BRANCHES.map((b) => (
-            <option key={b.value} value={b.value}>
-              {b.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="block">
-        <span className="label">Lien de parenté</span>
-        <select className="field" value={filters.kinship} onChange={(e) => update({ kinship: e.target.value })}>
-          <option value="">Tous</option>
-          {KINSHIPS.map((k) => (
-            <option key={k} value={k}>
-              {k}
-            </option>
-          ))}
-        </select>
-      </label>
-      {activeFilterCount > 0 && (
-        <button
-          type="button"
-          onClick={() =>
-            update({ sosaOnly: false, missing: "", kinship: "", commune: "", century: "", generation: "", branch: "" })
-          }
-          className={buttonClass("quiet", "self-start -ml-1", "sm")}
-        >
-          Réinitialiser les filtres
-        </button>
-      )}
-    </div>
+    <PersonFilterPanel
+      people={people}
+      base={people.filter((p) => passes(p, { ...filters, fields: {} }, shownView === "tableau"))}
+      filters={filters}
+      update={update}
+      resultCount={filtered.length}
+    />
   );
 
   return (
@@ -524,7 +448,7 @@ export function PersonExplorer({
           </>
         ) : (
           <Popover
-            panelClassName="w-72 p-3"
+            panelClassName="w-[min(26rem,calc(100vw-22rem))] max-h-[min(75vh,44rem)] overflow-y-auto overscroll-contain p-3"
             trigger={(props) => (
               <button type="button" {...props} className={buttonClass("secondary", props.open ? "bg-surface-2" : "")}>
                 <IconFilter size={14} />
@@ -696,13 +620,38 @@ export function PersonExplorer({
             <FilterChip onRemove={() => update({ query: "" })}>« {filters.query.trim()} »</FilterChip>
           )}
           {filters.sosaOnly && <FilterChip onRemove={() => update({ sosaOnly: false })}>Sosa uniquement</FilterChip>}
-          {filters.missing && (
-            <FilterChip onRemove={() => update({ missing: "" })}>Sans {filters.missing.toLowerCase()}</FilterChip>
+          {activeFields(filters.fields).map(({ key, label }) => (
+            <FilterChip
+              key={key}
+              onRemove={() => {
+                const fields = { ...filters.fields };
+                delete fields[key];
+                update({ fields });
+              }}
+            >
+              {label}
+            </FilterChip>
+          ))}
+          {filters.surname && <FilterChip onRemove={() => update({ surname: "" })}>Nom : {filters.surname}</FilterChip>}
+          {filters.sex && (
+            <FilterChip onRemove={() => update({ sex: "" })}>
+              Sexe : {SEXES.find((s) => s.value === filters.sex)?.label.toLowerCase() ?? filters.sex}
+            </FilterChip>
           )}
           {filters.commune && <FilterChip onRemove={() => update({ commune: "" })}>{filters.commune}</FilterChip>}
           {filters.century && (
             <FilterChip onRemove={() => update({ century: "" })}>
               Né·e au {CENTURIES.find((c) => c.value === filters.century)?.label ?? filters.century}
+            </FilterChip>
+          )}
+          {filters.deathCentury && (
+            <FilterChip onRemove={() => update({ deathCentury: "" })}>
+              Décédé·e au {CENTURIES.find((c) => c.value === filters.deathCentury)?.label ?? filters.deathCentury}
+            </FilterChip>
+          )}
+          {filters.completion && (
+            <FilterChip onRemove={() => update({ completion: "" })}>
+              Cases remplies : {COMPLETIONS.find((c) => c.value === filters.completion)?.label.toLowerCase() ?? filters.completion}
             </FilterChip>
           )}
           {filters.generation && (

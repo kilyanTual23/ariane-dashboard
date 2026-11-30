@@ -4,6 +4,8 @@ import { notFound } from "next/navigation";
 
 import { PersonExplorer, type GridPerson } from "@/components/PersonExplorer";
 import { PageHeader } from "@/components/ui";
+import { detectAllAnomalies } from "@/lib/anomalies";
+import { encodeFieldStates } from "@/lib/person-fields";
 import {
   filtersCookie,
   filtersFromParams,
@@ -12,7 +14,7 @@ import {
   parseView,
   sanitize,
 } from "@/lib/person-filters";
-import { getProfileBySlug, listPersons } from "@/lib/queries";
+import { getProfileBySlug, listPersons, listTasks } from "@/lib/queries";
 import { commune, generationOf } from "@/lib/stats";
 
 /** Sosa n ≥ 2 : branche paternelle si le n° tombe dans la première moitié de sa génération. */
@@ -40,12 +42,17 @@ export default async function PersonsPage({ params, searchParams }: PageProps<"/
   const initialFilters = hasFilterParams(sp) ? filtersFromParams(sp) : sanitize(stored.f);
   const initialView = parseView(sp.vue) ?? (hasFilterParams(sp) ? null : stored.v) ?? "grille";
 
-  const rawPersons = await listPersons(profile.id);
+  const [rawPersons, tasks] = await Promise.all([listPersons(profile.id), listTasks(profile.id)]);
+  const withTask = new Set(
+    tasks.filter((t) => t.status === "À faire" || t.status === "En cours").map((t) => t.person_id),
+  );
+  const withAnomaly = new Set(detectAllAnomalies(rawPersons).map((a) => a.personId));
   const people: GridPerson[] = rawPersons.map((p) => ({
     id: p.id,
     name: p.displayName,
     given: p.given_names,
     surname: p.surname,
+    sex: p.sex,
     sosa: p.sosa,
     status: p.status,
     kinship: p.kinship,
@@ -73,6 +80,7 @@ export default async function PersonsPage({ params, searchParams }: PageProps<"/
     ],
     generation: generationOf(p.sosa),
     branch: branchOf(p.sosa),
+    states: encodeFieldStates(p, { hasOpenTask: withTask.has(p.id), hasAnomaly: withAnomaly.has(p.id) }),
   }));
 
   return (

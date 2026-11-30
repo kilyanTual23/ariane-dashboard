@@ -21,6 +21,27 @@ export function orderParents<T extends { id: number; sex: "M" | "F" | string | n
   return { first, second, others };
 }
 
+/**
+ * Places de père et de mère, pour savoir laquelle reste à trouver. Un parent de sexe inconnu tient
+ * la place restante ; avec deux parents de même sexe, l'autre place n'est pas à chercher (dispensée).
+ */
+export function parentSlots(parents: { sex: "M" | "F" | null }[]): {
+  father: "vide" | "rempli" | "dispense";
+  mother: "vide" | "rempli" | "dispense";
+} {
+  if (parents.length < 2) {
+    const isMother = parents[0]?.sex === "F";
+    return {
+      father: parents.length && !isMother ? "rempli" : "vide",
+      mother: isMother ? "rempli" : "vide",
+    };
+  }
+  return {
+    father: parents.some((p) => p.sex !== "F") ? "rempli" : "dispense",
+    mother: parents.some((p) => p.sex !== "M") ? "rempli" : "dispense",
+  };
+}
+
 /** Intitulé d'un parent selon son propre sexe. */
 export function parentLabel(sex: string | null | undefined): string {
   return sex === "M" ? "Père" : sex === "F" ? "Mère" : "Parent";

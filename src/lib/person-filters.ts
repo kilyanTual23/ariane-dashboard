@@ -3,6 +3,8 @@
  * du cookie de mémorisation) et le client (barre d'outils).
  */
 
+import { fieldsFromParam, fieldsToParam, sanitizeFields, type FieldFilters } from "./person-fields";
+
 export type SortKey = "name" | "sosa" | "birth" | "death" | "filled" | "status";
 export type ViewKey = "grille" | "liste" | "tableau";
 
@@ -11,11 +13,19 @@ export type FilterState = {
   status: string;
   sosaOnly: boolean;
   kinship: string;
-  missing: string;
+  /** Cases vides, remplies ou dispensées : { pere: "vide" }. */
+  fields: FieldFilters;
+  surname: string;
+  /** « M », « F » ou « ? » (non renseigné). */
+  sex: string;
   /** Commune où un événement (naissance, mariage, décès) a eu lieu. */
   commune: string;
   /** Siècle de naissance : « 1700 » pour le XVIIIe. */
   century: string;
+  /** Siècle de décès, même écriture. */
+  deathCentury: string;
+  /** Tranche de cases remplies, par sa borne basse : « 75 » pour 75 à 99 %. */
+  completion: string;
   /** Génération Sosa : « 3 » pour les grands-parents. */
   generation: string;
   /** Branche de l'ascendance : paternelle ou maternelle. */
@@ -29,9 +39,13 @@ export const DEFAULT_FILTERS: FilterState = {
   status: "",
   sosaOnly: false,
   kinship: "",
-  missing: "",
+  fields: {},
+  surname: "",
+  sex: "",
   commune: "",
   century: "",
+  deathCentury: "",
+  completion: "",
   generation: "",
   branch: "",
   sort: "name",
@@ -51,6 +65,20 @@ export const BRANCHES = [
   { value: "maternelle", label: "Branche maternelle" },
 ];
 
+export const SEXES = [
+  { value: "M", label: "Homme" },
+  { value: "F", label: "Femme" },
+  { value: "?", label: "Non renseigné" },
+];
+
+export const COMPLETIONS = [
+  { value: "0", label: "Moins de 25 %" },
+  { value: "25", label: "25 à 49 %" },
+  { value: "50", label: "50 à 74 %" },
+  { value: "75", label: "75 à 99 %" },
+  { value: "100", label: "100 %" },
+];
+
 export const SORTS: { key: SortKey; label: string; defaultDesc?: boolean }[] = [
   { key: "name", label: "Nom de famille" },
   { key: "sosa", label: "Numéro Sosa" },
@@ -60,21 +88,30 @@ export const SORTS: { key: SortKey; label: string; defaultDesc?: boolean }[] = [
   { key: "status", label: "Statut" },
 ];
 
-export const MISSING_FILTERS = [
-  "Acte de naissance",
-  "Acte de mariage",
-  "Acte de décès",
-  "Parents",
-  "Date de naissance",
-  "Lieu de naissance",
-  "Date de décès",
-] as const;
+/** L'ancien filtre « Il manque » (liens, cookies et vues enregistrées) → la case vide correspondante. */
+const LEGACY_MISSING: Record<string, string> = {
+  "Acte de naissance": "naissance-acte",
+  "Acte de mariage": "mariage-acte",
+  "Acte de décès": "deces-acte",
+  Parents: "parents",
+  "Date de naissance": "naissance-date",
+  "Lieu de naissance": "naissance-lieu",
+  "Date de décès": "deces-date",
+};
+
+function legacyFields(missing: unknown): FieldFilters {
+  const key = typeof missing === "string" ? LEGACY_MISSING[missing] : undefined;
+  return key ? { [key]: "vide" } : {};
+}
 
 export const VIEWS: ViewKey[] = ["grille", "liste", "tableau"];
 
 export const filtersCookie = (slug: string) => `ariane-personnes-${slug}`;
 
-const PARAM_KEYS = ["q", "statut", "sosa", "lien", "manquant", "commune", "siecle", "gen", "branche", "tri", "ordre"];
+const PARAM_KEYS = [
+  "q", "statut", "sosa", "lien", "manquant", "champs", "nom", "sexe", "commune", "siecle", "deces", "cases", "gen",
+  "branche", "tri", "ordre",
+];
 
 type Params = Record<string, string | string[] | undefined>;
 
@@ -87,20 +124,24 @@ export function hasFilterParams(sp: Params) {
 }
 
 export function filtersFromParams(sp: Params): FilterState {
-  const tri = one(sp.tri);
-  return {
-    query: one(sp.q) ?? "",
-    status: one(sp.statut) ?? "",
+  return sanitize({
+    query: one(sp.q),
+    status: one(sp.statut),
     sosaOnly: one(sp.sosa) === "1" || one(sp.sosa) === "true",
-    kinship: one(sp.lien) ?? "",
-    missing: one(sp.manquant) ?? "",
-    commune: one(sp.commune) ?? "",
-    century: one(sp.siecle) ?? "",
-    generation: one(sp.gen) ?? "",
-    branch: one(sp.branche) ?? "",
-    sort: SORTS.some((s) => s.key === tri) ? (tri as SortKey) : "name",
+    kinship: one(sp.lien),
+    missing: one(sp.manquant),
+    fields: fieldsFromParam(one(sp.champs) ?? ""),
+    surname: one(sp.nom),
+    sex: one(sp.sexe),
+    commune: one(sp.commune),
+    century: one(sp.siecle),
+    deathCentury: one(sp.deces),
+    completion: one(sp.cases),
+    generation: one(sp.gen),
+    branch: one(sp.branche),
+    sort: one(sp.tri) as SortKey | undefined,
     desc: one(sp.ordre) === "desc",
-  };
+  });
 }
 
 export function filtersToParams(f: FilterState, view: ViewKey): URLSearchParams {
@@ -110,9 +151,14 @@ export function filtersToParams(f: FilterState, view: ViewKey): URLSearchParams 
   if (f.status) params.set("statut", f.status);
   if (f.sosaOnly) params.set("sosa", "1");
   if (f.kinship) params.set("lien", f.kinship);
-  if (f.missing) params.set("manquant", f.missing);
+  const fields = fieldsToParam(f.fields);
+  if (fields) params.set("champs", fields);
+  if (f.surname) params.set("nom", f.surname);
+  if (f.sex) params.set("sexe", f.sex);
   if (f.commune) params.set("commune", f.commune);
   if (f.century) params.set("siecle", f.century);
+  if (f.deathCentury) params.set("deces", f.deathCentury);
+  if (f.completion) params.set("cases", f.completion);
   if (f.generation) params.set("gen", f.generation);
   if (f.branch) params.set("branche", f.branch);
   if (f.sort !== "name") params.set("tri", f.sort);
@@ -128,8 +174,11 @@ export function parseView(v: string | string[] | undefined): ViewKey | null {
   return null;
 }
 
+/** Filtres venus de l'extérieur (cookie, vue enregistrée), y compris l'ancien « Il manque ». */
+export type PartialFilters = Partial<FilterState> & { missing?: unknown };
+
 /** Contenu du cookie de mémorisation : filtres + vue. */
-export type StoredFilters = { f?: Partial<FilterState>; v?: ViewKey };
+export type StoredFilters = { f?: PartialFilters; v?: ViewKey };
 
 export function parseStored(raw: string | undefined): StoredFilters {
   if (!raw) return {};
@@ -141,23 +190,31 @@ export function parseStored(raw: string | undefined): StoredFilters {
   }
 }
 
-export function sanitize(partial: Partial<FilterState> | undefined): FilterState {
-  const f = { ...DEFAULT_FILTERS, ...(partial ?? {}) };
+export function sanitize(partial: PartialFilters | undefined): FilterState {
+  const f: PartialFilters = partial ?? {};
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
   return {
-    query: typeof f.query === "string" ? f.query : "",
-    status: typeof f.status === "string" ? f.status : "",
+    query: text(f.query),
+    status: text(f.status),
     sosaOnly: Boolean(f.sosaOnly),
-    kinship: typeof f.kinship === "string" ? f.kinship : "",
-    missing: typeof f.missing === "string" ? f.missing : "",
-    commune: typeof f.commune === "string" ? f.commune : "",
-    century: typeof f.century === "string" ? f.century : "",
-    generation: typeof f.generation === "string" ? f.generation : "",
-    branch: typeof f.branch === "string" ? f.branch : "",
-    sort: SORTS.some((s) => s.key === f.sort) ? f.sort : "name",
+    kinship: text(f.kinship),
+    fields: { ...legacyFields(f.missing), ...sanitizeFields(f.fields) },
+    surname: text(f.surname),
+    sex: text(f.sex),
+    commune: text(f.commune),
+    century: text(f.century),
+    deathCentury: text(f.deathCentury),
+    completion: text(f.completion),
+    generation: text(f.generation),
+    branch: text(f.branch),
+    sort: SORTS.find((s) => s.key === f.sort)?.key ?? DEFAULT_FILTERS.sort,
     desc: Boolean(f.desc),
   };
 }
 
 export function countActiveFilters(f: FilterState) {
-  return [f.sosaOnly, f.kinship, f.missing, f.commune, f.century, f.generation, f.branch].filter(Boolean).length;
+  const others = [
+    f.sosaOnly, f.kinship, f.surname, f.sex, f.commune, f.century, f.deathCentury, f.completion, f.generation, f.branch,
+  ];
+  return Object.keys(f.fields).length + others.filter(Boolean).length;
 }
